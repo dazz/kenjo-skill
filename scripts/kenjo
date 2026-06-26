@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+# kenjo - CLI for Kenjo attendance tracking
+# JSON output for all commands except `auth` and `help`.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="$SCRIPT_DIR/config"
+LEGACY_CONFIG="$HOME/.config/kenjo/config"
+API_BASE="https://api.kenjo.io"
+USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+
+# --- dependency check ---
+
+for cmd in curl jq; do
+  command -v "$cmd" >/dev/null 2>&1 || {
+    echo "{\"status\":\"error\",\"message\":\"Missing dependency: $cmd\"}"
+    exit 1
+  }
+done
+
+# --- helpers ---
+
+err_json() {
+  jq -cn --arg msg "$1" '{status:"error",message:$msg}'
+  exit 1
+}
+
+# one-shot migration: copy legacy config if new one is absent
+migrate_legacy_config() {
+  if [[ ! -f "$CONFIG_FILE" && -f "$LEGACY_CONFIG" ]]; then
+    cp "$LEGACY_CONFIG" "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+  fi
+}
+
+config_set() {
+  local key="$1" val="$2" tmp
+  tmp="$CONFIG_FILE.tmp"
+  : > "$tmp"
+  [[ -f "$CONFIG_FILE" ]] && grep -v "^$key=" "$CONFIG_FILE" >> "$tmp" || true
+  echo "$key=$val" >> "$tmp"
+  mv "$tmp" "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+}
+
+config_get() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  grep "^$1=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d= -f2-
+}
+
+# --- JWT decode (via jq) ---
+
+base64url_decode() {
+  local s="$1"
+  local pad=$(( (4 - ${#s} % 4) % 4 ))
+  local padded="$s"
+  while (( pad-- > 0 )); do padded="${padded}="; done
+  printf '%s' "$padded" | tr '_-' '/+' | base64 -d 2>/dev/null
+}
+
+jwt_payload_json() {
+  local payload
+  payload=$(printf '%s' "$1" | cut -d. -f2)
+  base64url_decode "$payload"
+}
+
+jwt_field() {
+  jwt_payload_json "$1" | jq -r ".$2 // empty" 2>/dev/null
+}
+
+# --- API ---
+
+# api <METHOD> <PATH> [BODY]
+# On success: prints response body, returns 0.
+# On failure: prints error JSON to stderr, returns 1.
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  local token
+  token=$(config_get TOKEN)
+  [[ -z "$token" ]] && { err_json "No token stored. Run: kenjo auth <token>"; }
+
+  local args=(-s -X "$method"
+    -H "authorization: Bearer $token"
+    -H "accept: application/json, text/plain, */*"
+    -H "content-type: application/json"
+    -H "origin: https://app.kenjo.io"
+    -H "referer: https://app.kenjo.io/"
+    -H "user-agent: $USER_AGENT")
+  [[ -n "$body" ]] && args+=(--data-raw "$body")
+
+  local raw http_code resp
+  raw=$(curl "${args[@]}" -w "\n%{http_code}" "${API_BASE}${path}" 2>/dev/null) || true
+  http_code=$(printf '%s' "$raw" | tail -n1)
+  resp=$(printf '%s' "$raw" | head -n -1)
+
+  if [[ -z "$http_code" || "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
+    local msg
+    msg=$(printf '%s' "$resp" | jq -r '.message // .error // empty' 2>/dev/null || true)
+    [[ -z "$msg" ]] && msg="HTTP ${http_code:-no response}"
+    if [[ "$http_code" == "401" || "$http_code" == "403" ]]; then
+      msg="$msg — token may be expired, run: kenjo auth <new-token>"
+    fi
+    jq -cn --arg msg "API returned ${http_code}: $msg" '{status:"error",message:$msg}' >&2
+    return 1
+  fi
+
+  printf '%s' "$resp"
+}
+
+# require valid (non-expired) token; exports TOKEN and OWNER_ID
+require_auth() {
+  migrate_legacy_config
+  local token owner exp now
+  token=$(config_get TOKEN)
+  owner=$(config_get OWNER_ID)
+  [[ -z "$token" ]] && err_json "No token stored. Run: kenjo auth <token>"
+  [[ -z "$owner" ]] && err_json "No owner ID stored. Re-run: kenjo auth <token>"
+
+  exp=$(jwt_field "$token" exp)
+  now=$(date +%s)
+  if [[ -n "$exp" && "$now" -ge "$exp" ]]; then
+    err_json "Token expired. Copy a fresh token from app.kenjo.io and run: kenjo auth <token>"
+  fi
+
+  TOKEN="$token"
+  OWNER_ID="$owner"
+}
+
+# --- time helpers ---
+
+time_to_minutes() {
+  local t="$1"
+  [[ "$t" =~ ^([0-9]{1,2}):([0-9]{2})$ ]] || err_json "Invalid time format '$t'. Use HH:MM."
+  echo $(( 10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]} ))
+}
+
+minutes_to_time() {
+  printf "%02d:%02d" $(( $1 / 60 )) $(( $1 % 60 ))
+}
+
+# § 4 ArbZG break minutes: >6h→30, >9h→45
+required_break_minutes() {
+  local m="$1"
+  if   [[ "$m" -gt 540 ]]; then echo 45
+  elif [[ "$m" -gt 360 ]]; then echo 30
+  else echo 0
+  fi
+}
+
+# build breaks JSON (single break, placed mid-shift)
+build_breaks_json() {
+  local start_min="$1" end_min="$2" dur="$3"
+  if [[ "$dur" -eq 0 ]]; then echo "[]"; return; fi
+  local mid=$(( (start_min + end_min) / 2 ))
+  local bs=$(( mid - dur / 2 ))
+  local be=$(( bs + dur ))
+  jq -cn --argjson s "$bs" --argjson e "$be" \
+    '[{start:$s,end:$e,autoDeducted:false,suggestedBreak:0,triggeredAfter:0}]'
+}
+
+# --- commands ---
+
+cmd_auth() {
+  [[ $# -lt 1 ]] && { echo "Usage: kenjo auth <bearer-token>" >&2; exit 1; }
+  local token="$1"
+
+  [[ "$token" == eyJ* ]] || { echo "Error: token must be a JWT (starts with 'eyJ')" >&2; exit 1; }
+
+  local subject exp
+  subject=$(jwt_field "$token" sub)
+  exp=$(jwt_field "$token" exp)
+  [[ -z "$subject" ]] && { echo "Error: could not decode JWT subject (sub claim)" >&2; exit 1; }
+
+  local now
+  now=$(date +%s)
+  if [[ -n "$exp" && "$now" -ge "$exp" ]]; then
+    echo "Error: token is already expired" >&2
+    exit 1
+  fi
+
+  # validate against API (read-only call against limits-config endpoint)
+  local now_iso
+  now_iso=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+  local raw http_code
+  raw=$(curl -s -w "\n%{http_code}" \
+    -H "authorization: Bearer $token" \
+    -H "accept: application/json, text/plain, */*" \
+    -H "origin: https://app.kenjo.io" \
+    -H "referer: https://app.kenjo.io/" \
+    -H "user-agent: $USER_AGENT" \
+    "${API_BASE}/controller/user-attendance/limits-config/${subject}/${now_iso}" 2>/dev/null) || true
+  http_code=$(printf '%s' "$raw" | tail -n1)
+
+  if [[ -z "$http_code" || "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
+    echo "Error: token failed validation against Kenjo API (HTTP ${http_code:-no response})" >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  config_set TOKEN "$token"
+  config_set OWNER_ID "$subject"
+
+  local exp_human="unknown"
+  [[ -n "$exp" ]] && exp_human=$(date -d "@${exp}" 2>/dev/null || date -r "${exp}" 2>/dev/null || echo "unknown")
+  echo "Token saved. User ID: ${subject}"
+  echo "Expires: ${exp_human}"
+}
+
+cmd_status() {
+  migrate_legacy_config
+  local token owner exp now
+  token=$(config_get TOKEN)
+  owner=$(config_get OWNER_ID)
+
+  if [[ -z "$token" ]]; then
+    err_json "No token stored. Run: kenjo auth <token>"
+  fi
+
+  exp=$(jwt_field "$token" exp)
+  now=$(date +%s)
+
+  local valid=true expires_at=null remaining=null
+  if [[ -n "$exp" ]]; then
+    expires_at=$(jq -cn --argjson e "$exp" '$e | todateiso8601')
+    remaining=$(( exp - now ))
+    if [[ "$remaining" -le 0 ]]; then valid=false; remaining=0; fi
+  fi
+
+  jq -cn \
+    --arg user "$owner" \
+    --argjson valid "$valid" \
+    --argjson exp_at "$expires_at" \
+    --argjson rem "$remaining" \
+    '{status:"ok", user_id:$user, token:{valid:$valid, expires_at:$exp_at, seconds_remaining:$rem}}'
+}
+
+cmd_categories() {
+  require_auth
+  local now_iso
+  now_iso=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+
+  local resp
+  resp=$(api GET "/controller/user-attendance/limits-config/${OWNER_ID}/${now_iso}") || exit 1
+
+  printf '%s' "$resp" | jq '{
+    status: "ok",
+    categories: [
+      (.categories // .attendanceCategories // [])[]
+      | { id: (._id // .id), name: .name }
+      | select(.id != null and .name != null)
+    ]
+  }'
+}
+
+# fetch attendance entry for a date; outputs raw API JSON (object, array, or empty/null)
+fetch_entry_for_date() {
+  local date_iso="$1"
+  local date_utc="${date_iso}T00:00:00.000Z"
+  local body
+  body=$(jq -cn --arg owner "$OWNER_ID" --arg d "$date_utc" \
+    '{ownerId:$owner, date:$d, _deleted:false}')
+  api POST "/user-attendance-db/find" "$body"
+}
+
+cmd_list() {
+  require_auth
+  local date_arg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --date) shift; date_arg="$1" ;;
+      *) err_json "Unknown argument: $1" ;;
+    esac
+    shift
+  done
+  [[ -z "$date_arg" ]] && err_json "Missing required argument: --date"
+  [[ "$date_arg" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || err_json "Invalid date '$date_arg'. Use YYYY-MM-DD."
+
+  local resp
+  resp=$(fetch_entry_for_date "$date_arg") || exit 1
+  [[ -z "$resp" ]] && resp="null"
+
+  printf '%s' "$resp" | jq --arg d "$date_arg" '
+    def two: tostring | (if length < 2 then "0" + . else . end);
+    def hhmm(m): ((m / 60) | floor | two) + ":" + ((m % 60) | two);
+    def entry_obj(o):
+      {
+        id: (o._id // o.id // null),
+        start: (if (o.startTime // null) != null then hhmm(o.startTime) else null end),
+        end:   (if (o.endTime // null)   != null then hhmm(o.endTime)   else null end),
+        break_minutes: (o.breakTime // 0),
+        category_id: (o.attendanceCategoryId // null),
+        locked: (o._approved // false),
+        approved: (o._approved // false)
+      };
+
+    if . == null then
+      { status:"ok", date:$d, entry: null }
+    elif type == "array" then
+      (if length == 0 then { status:"ok", date:$d, entry: null }
+       else { status:"ok", date:$d, entry: entry_obj(.[0]) } end)
+    elif type == "object" and ((._id // .id) != null) then
+      { status:"ok", date:$d, entry: entry_obj(.) }
+    else
+      { status:"ok", date:$d, entry: null }
+    end
+  '
+}
+
+cmd_log() {
+  require_auth
+  local start_time="" end_time="" date_arg="" category_name="" no_break=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --date) shift; date_arg="$1" ;;
+      --category|-c) shift; category_name="$1" ;;
+      --no-break) no_break=1 ;;
+      *)
+        if   [[ -z "$start_time" ]]; then start_time="$1"
+        elif [[ -z "$end_time" ]]; then end_time="$1"
+        else err_json "Unexpected argument: $1"
+        fi ;;
+    esac
+    shift
+  done
+
+  [[ -z "$start_time" || -z "$end_time" ]] && \
+    err_json "Usage: kenjo log <start HH:MM> <end HH:MM> --date YYYY-MM-DD [--category NAME] [--no-break]"
+  [[ -z "$date_arg" ]] && err_json "Missing required argument: --date"
+  [[ "$date_arg" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || err_json "Invalid date '$date_arg'. Use YYYY-MM-DD."
+
+  local start_min end_min
+  start_min=$(time_to_minutes "$start_time")
+  end_min=$(time_to_minutes "$end_time")
+  [[ "$end_min" -le "$start_min" ]] && err_json "End time must be after start time."
+
+  local date_iso="$date_arg"
+  local date_utc="${date_iso}T00:00:00.000Z"
+
+  # break logic (§ 4 ArbZG)
+  local gross=$(( end_min - start_min ))
+  local required_break break_min break_json break_reason="" break_auto=false
+  required_break=$(required_break_minutes "$gross")
+  if [[ "$no_break" -eq 1 ]]; then
+    break_min=0
+    break_json="[]"
+  elif [[ "$required_break" -gt 0 ]]; then
+    break_min="$required_break"
+    break_json=$(build_breaks_json "$start_min" "$end_min" "$required_break")
+    break_auto=true
+    if [[ "$gross" -gt 540 ]]; then
+      break_reason="§ 4 ArbZG: shift > 9h requires 45 min break"
+    else
+      break_reason="§ 4 ArbZG: shift > 6h requires 30 min break"
+    fi
+  else
+    break_min=0
+    break_json="[]"
+  fi
+  local net=$(( gross - break_min ))
+
+  # resolve category if given
+  local category_id="" category_resolved_name=""
+  if [[ -n "$category_name" ]]; then
+    local now_iso resp
+    now_iso=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+    resp=$(api GET "/controller/user-attendance/limits-config/${OWNER_ID}/${now_iso}") || exit 1
+    local hit
+    hit=$(printf '%s' "$resp" | jq -r --arg n "$category_name" '
+      [ (.categories // .attendanceCategories // [])[]
+        | { id: (._id // .id), name: .name }
+        | select(.id != null and .name != null and (.name | ascii_downcase) == ($n | ascii_downcase))
+      ] | .[0] // empty | "\(.id)\t\(.name)"
+    ')
+    if [[ -z "$hit" ]]; then
+      err_json "Category '${category_name}' not found. Run: kenjo categories"
+    fi
+    category_id=$(printf '%s' "$hit" | cut -f1)
+    category_resolved_name=$(printf '%s' "$hit" | cut -f2)
+  fi
+
+  # find existing entry
+  local existing entry_id
+  existing=$(fetch_entry_for_date "$date_iso") || exit 1
+  entry_id=$(printf '%s' "$existing" | jq -r '
+    if . == null or . == "" then empty
+    elif type == "array" then (.[0]._id // .[0].id // empty)
+    elif type == "object" then (._id // .id // empty)
+    else empty end
+  ' 2>/dev/null)
+
+  local body action
+  if [[ -n "$entry_id" ]]; then
+    action="updated"
+    body=$(jq -cn \
+      --arg d "$date_utc" \
+      --argjson sm "$start_min" \
+      --argjson em "$end_min" \
+      --argjson bm "$break_min" \
+      --arg owner "$OWNER_ID" \
+      --argjson breaks "$break_json" \
+      --arg cat "$category_id" \
+      '{
+        date:$d, startTime:$sm, endTime:$em,
+        breakTime:$bm, paidBreakTime:0,
+        beforeAutoCreated:false, afterAutoCreated:false,
+        ownerId:$owner, breaks:$breaks,
+        interface:"attendance-tab"
+      } + (if $cat == "" then {} else {attendanceCategoryId:$cat} end)')
+    api PUT "/user-attendance-db/${entry_id}" "$body" >/dev/null || exit 1
+  else
+    action="created"
+    body=$(jq -cn \
+      --arg d "$date_utc" \
+      --argjson sm "$start_min" \
+      --argjson em "$end_min" \
+      --argjson bm "$break_min" \
+      --arg owner "$OWNER_ID" \
+      --argjson breaks "$break_json" \
+      --arg cat "$category_id" \
+      '{
+        _userId:$owner, ownerId:$owner, date:$d,
+        startTime:$sm, endTime:$em,
+        breakTime:$bm, paidBreakTime:0,
+        breaks:$breaks, _changesTracking:[],
+        _deleted:false, _approved:false,
+        interface:"attendance-tab"
+      } + (if $cat == "" then {} else {attendanceCategoryId:$cat} end)')
+    local created
+    created=$(api POST "/user-attendance-db" "$body") || exit 1
+    entry_id=$(printf '%s' "$created" | jq -r '._id // .id // empty')
+  fi
+
+  jq -cn \
+    --arg action "$action" \
+    --arg id "$entry_id" \
+    --arg date "$date_iso" \
+    --arg start "$(minutes_to_time "$start_min")" \
+    --arg end "$(minutes_to_time "$end_min")" \
+    --argjson gross "$gross" \
+    --argjson net "$net" \
+    --argjson break_min "$break_min" \
+    --argjson break_auto "$break_auto" \
+    --arg break_reason "$break_reason" \
+    --arg cat_id "$category_id" \
+    --arg cat_name "$category_resolved_name" \
+    '{
+      status: "ok",
+      action: $action,
+      id: $id,
+      date: $date,
+      start: $start,
+      end: $end,
+      gross_minutes: $gross,
+      net_minutes: $net,
+      break: {
+        minutes: $break_min,
+        auto: $break_auto,
+        reason: (if $break_reason == "" then null else $break_reason end)
+      }
+    }
+    + (if $cat_id == "" then {} else {category:{id:$cat_id, name:$cat_name}} end)'
+}
+
+cmd_help() {
+  cat <<'EOF'
+kenjo — Kenjo attendance tracking CLI
+
+COMMANDS
+  auth <token>                  Save bearer token from browser (validates against API)
+  log <start> <end>             Log/update attendance for a date
+    --date YYYY-MM-DD           Required: date to log
+    --category <name>           Attach an attendance category
+    --no-break                  Skip automatic break insertion (§ 4 ArbZG)
+  list --date YYYY-MM-DD        Show the entry for a date (or null if none)
+  categories                    List attendance categories
+  status                        Show token status (JSON)
+  help                          Show this help
+
+EXAMPLES
+  kenjo auth eyJhbGci...
+  kenjo log 09:00 17:30 --date 2026-06-08
+  kenjo log 09:00 17:30 --date 2026-06-08 --category Home-Office
+  kenjo list --date 2026-06-08
+  kenjo categories
+  kenjo status
+
+TOKEN
+  Open DevTools on app.kenjo.io, find a request to api.kenjo.io, copy the
+  Authorization header value (without "Bearer ") and run: kenjo auth <token>.
+  Tokens last ~48 hours.
+
+All commands except `auth` and `help` output JSON: {"status":"ok"|"error", ...}.
+EOF
+}
+
+# --- dispatcher ---
+
+[[ $# -lt 1 ]] && { cmd_help; exit 0; }
+
+case "$1" in
+  auth)            shift; cmd_auth "$@" ;;
+  log)             shift; cmd_log "$@" ;;
+  list)            shift; cmd_list "$@" ;;
+  categories)      cmd_categories ;;
+  status)          cmd_status ;;
+  help|--help|-h)  cmd_help ;;
+  *) err_json "Unknown command: $1" ;;
+esac
